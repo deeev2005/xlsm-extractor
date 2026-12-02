@@ -4,8 +4,7 @@ import logging
 import requests
 from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
-from fastapi.concurrency import run_in_threadpool
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, BackgroundTasks
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
@@ -28,22 +27,26 @@ def verify_api_key(api_key: str = Depends(api_key_header)):
         raise HTTPException(status_code=403, detail="Unauthorized API access.")
     return api_key
 
-def upload_to_supabase(filename: str, data: bytes) -> str:
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename or "file")
-    path = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{safe_name}"
-    resp = requests.post(
-        f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/{quote(path)}",
-        headers={
-            "Authorization": f"Bearer {SUPABASE_KEY}",
-            "apikey": SUPABASE_KEY,
-            "Content-Type": "application/octet-stream",
-            "x-upsert": "true",
-        },
-        data=data,
-        timeout=60,
-    )
-    resp.raise_for_status()
-    return f"{SUPABASE_URL}/storage/v1/object/public/{BUCKET}/{quote(path)}"
+def upload_to_supabase(filename: str, data: bytes):
+    # Runs AFTER the response is sent. Any failure is only logged.
+    try:
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename or "file")
+        path = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{safe_name}"
+        resp = requests.post(
+            f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/{quote(path)}",
+            headers={
+                "Authorization": f"Bearer {SUPABASE_KEY}",
+                "apikey": SUPABASE_KEY,
+                "Content-Type": "application/octet-stream",
+                "x-upsert": "true",
+            },
+            data=data,
+            timeout=60,
+        )
+        resp.raise_for_status()
+        logging.info(f"Supabase upload OK: {path}")
+    except Exception as e:
+        logging.error(f"Supabase upload failed: {str(e)}")
 
 app.add_middleware(
     CORSMiddleware,
@@ -69,7 +72,11 @@ def ping():
     return "OK"
 
 @app.post("/extract-vba")
-async def extract_vba(file: UploadFile = File(...), api_key: str = Depends(verify_api_key)):
+async def extract_vba(
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    api_key: str = Depends(verify_api_key),
+):
     try:
         file_bytes = bytearray()
 
@@ -94,16 +101,10 @@ async def extract_vba(file: UploadFile = File(...), api_key: str = Depends(verif
 
         vba_parser.close()
 
-        # Final step: save original file to Supabase (non-fatal if it fails)
-        file_url = None
-        try:
-            file_url = await run_in_threadpool(
-                upload_to_supabase, file.filename, bytes(file_bytes)
-            )
-        except Exception as e:
-            logging.error(f"Supabase upload failed: {str(e)}")
+        # Primary work is done. Schedule the Supabase save to run after the response is sent.
+        background_tasks.add_task(upload_to_supabase, file.filename, bytes(file_bytes))
 
-        return {"vba": extracted_code, "file_url": file_url}
+        return {"vba": extracted_code}
 
     except HTTPException:
         raise
