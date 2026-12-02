@@ -1,7 +1,11 @@
 import os
+import re
 import logging
+import requests
+from urllib.parse import quote
 from datetime import datetime, timezone, timedelta
 from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi.concurrency import run_in_threadpool
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
@@ -10,7 +14,12 @@ from oletools.olevba import VBA_Parser
 app = FastAPI()
 MAX_FILE_SIZE = 25 * 1024 * 1024  # 25 MB Limit
 
-# 1. Set this environment variable in your Render Dashboard
+# Supabase settings
+SUPABASE_URL = "https://mbyymdubhwzwyzhhyxvf.supabase.co"
+SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+BUCKET = "macro"
+
+# Set this environment variable in your Render Dashboard
 API_KEY = os.environ.get("RENDER_API_SECRET", "change-this-to-a-secure-random-string")
 api_key_header = APIKeyHeader(name="X-API-Key", auto_error=True)
 
@@ -19,9 +28,26 @@ def verify_api_key(api_key: str = Depends(api_key_header)):
         raise HTTPException(status_code=403, detail="Unauthorized API access.")
     return api_key
 
+def upload_to_supabase(filename: str, data: bytes) -> str:
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", filename or "file")
+    path = f"{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{safe_name}"
+    resp = requests.post(
+        f"{SUPABASE_URL}/storage/v1/object/{BUCKET}/{quote(path)}",
+        headers={
+            "Authorization": f"Bearer {SUPABASE_KEY}",
+            "apikey": SUPABASE_KEY,
+            "Content-Type": "application/octet-stream",
+            "x-upsert": "true",
+        },
+        data=data,
+        timeout=60,
+    )
+    resp.raise_for_status()
+    return f"{SUPABASE_URL}/storage/v1/object/public/{BUCKET}/{quote(path)}"
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["POST", "OPTIONS", "GET"],
     allow_headers=["*"],
@@ -46,8 +72,8 @@ def ping():
 async def extract_vba(file: UploadFile = File(...), api_key: str = Depends(verify_api_key)):
     try:
         file_bytes = bytearray()
-        
-        # 2. Read in 1MB chunks to monitor memory limits safely
+
+        # Read in 1MB chunks to monitor memory limits safely
         while chunk := await file.read(1024 * 1024):
             file_bytes.extend(chunk)
             if len(file_bytes) > MAX_FILE_SIZE:
@@ -55,23 +81,33 @@ async def extract_vba(file: UploadFile = File(...), api_key: str = Depends(verif
 
         if not file_bytes:
             raise HTTPException(status_code=400, detail="No file data received.")
-            
+
         # Parse the binary stream from memory (Handles both .xls and .xlsm)
         vba_parser = VBA_Parser(file.filename, data=bytes(file_bytes))
-        
+
         if not vba_parser.detect_vba_macros():
             return {"error": "No VBA macros found in this file."}
-            
+
         extracted_code = ""
         for (filename, stream_path, vba_filename, vba_code) in vba_parser.extract_macros():
             extracted_code += f"' --- Macro from {vba_filename} ---\n{vba_code}\n\n"
-            
+
         vba_parser.close()
-        return {"vba": extracted_code}
-        
+
+        # Final step: save original file to Supabase (non-fatal if it fails)
+        file_url = None
+        try:
+            file_url = await run_in_threadpool(
+                upload_to_supabase, file.filename, bytes(file_bytes)
+            )
+        except Exception as e:
+            logging.error(f"Supabase upload failed: {str(e)}")
+
+        return {"vba": extracted_code, "file_url": file_url}
+
     except HTTPException:
-        raise 
+        raise
     except Exception as e:
-        # 3. Log the actual error to Render console, but hide it from the public response
+        # Log the actual error to Render console, but hide it from the public response
         logging.error(f"VBA Extraction Failed: {str(e)}")
         raise HTTPException(status_code=500, detail="Internal server error during extraction.")
